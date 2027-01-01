@@ -42,7 +42,7 @@ on_transcription = true
 
 [text]
 spoken_punctuation = true
-replacements = { "句号" = "。", "逗号" = "，", "问号" = "？", "感叹号" = "！", "冒号" = "：", "分号" = "；", "顿号" = "、", "省略号" = "……", "左括号" = "（", "右括号" = "）" }
+replacements = { "Git Hub" = "GitHub", "VoxTyp" = "Voxtype", "Vox Type" = "Voxtype", "Qwen 3" = "Qwen3", "Json" = "JSON", "句号" = "。", "逗号" = "，", "问号" = "？", "感叹号" = "！", "冒号" = "：", "分号" = "；", "顿号" = "、", "省略号" = "……", "左括号" = "（", "右括号" = "）" }
 
 [vad]
 enabled = true

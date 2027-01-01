@@ -16,6 +16,14 @@ with open(sys.argv[1], 'rb') as f:
     c = tomllib.load(f)
 assert c['whisper']['remote_endpoint']=='http://127.0.0.1:18763'
 assert not c['hotkey']['enabled'] and c['vad']['backend']=='whisper'
+terms = c['text']['replacements']
+for spelling, expected in {
+    'Git Hub': 'GitHub', 'VoxTyp': 'Voxtype', 'Vox Type': 'Voxtype',
+    'Qwen 3': 'Qwen3', 'Json': 'JSON', '句号': '。',
+}.items():
+    assert terms[spelling] == expected, spelling
+assert not c.get('vocabulary', {}).get('terms')
+assert not c['text'].get('lard_disfluency', False)
 assert '@HOME@' not in str(c)
 PY
 cp "$cfg" "$HOME/saved"
