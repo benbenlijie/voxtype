@@ -1,0 +1,10 @@
+[Unit]
+Description=Voxtype mouse button, F8 and recording overlay
+PartOf=graphical-session.target
+After=graphical-session.target voxtype.service
+[Service]
+ExecStart=/usr/bin/python3 -Bu %h/.local/share/voxtype/controls/panel.py
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=graphical-session.target

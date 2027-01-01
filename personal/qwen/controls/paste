@@ -1,0 +1,3 @@
+#!/bin/sh
+"$HOME/.local/bin/voxtype-paste-x11" || exit $?
+touch "$XDG_RUNTIME_DIR/voxtype/paste-ok"
