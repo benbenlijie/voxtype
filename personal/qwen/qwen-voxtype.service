@@ -1,0 +1,10 @@
+[Unit]
+Description=Local Qwen3-ASR 1.7B for Voxtype
+[Service]
+WorkingDirectory=%h/.local/share/voxtype/qwen17
+Environment=HF_HUB_OFFLINE=1 OMP_NUM_THREADS=6
+ExecStart=%h/.local/share/voxtype/qwen17/venv/bin/python -B server.py
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=default.target

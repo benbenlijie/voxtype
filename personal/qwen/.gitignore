@@ -1,0 +1,9 @@
+__pycache__/
+*.wav
+*.mp3
+*.safetensors
+*.bin
+*.log
+model/
+venv/
+triton_cache/
