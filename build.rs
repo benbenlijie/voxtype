@@ -1,11 +1,10 @@
 //! Build script for voxtype
 //!
-//! Generates man pages from CLI definitions using clap_mangen.
+//! Generates man pages and shell completions from CLI definitions using
+//! clap_mangen and clap_complete.
 
 use clap::CommandFactory;
-use clap_mangen::Man;
 use std::env;
-use std::fs::{self, File};
 use std::io::Error;
 use std::path::PathBuf;
 
@@ -22,65 +21,63 @@ use std::path::PathBuf;
 mod cli;
 use cli::Cli;
 
+// The CLI help lists the engines from this enum, as `crate::TranscriptionEngine`.
+#[path = "src/config/engines/variants.rs"]
+#[allow(dead_code)]
+mod variants;
+use variants::TranscriptionEngine;
+
+// Shared with `cargo xtask man` and `cargo xtask completions`, which packaging
+// uses to render the same artifacts without compiling voxtype.
+#[path = "xtask/src/completions.rs"]
+mod completions;
+#[path = "xtask/src/man.rs"]
+mod man;
+
 fn main() -> Result<(), Error> {
-    // Before the man-page early return: the version must be stamped for
-    // every build, not just release builds.
+    // Before the man-page early return: the version and the CUDA major must
+    // be stamped for every build, not just release builds. parakeet.rs reads
+    // VOXTYPE_BUILD_CUDA_MAJOR with env!, so a dev or clippy build with a
+    // *-cuda feature fails to compile without it.
     expose_build_version();
+    expose_cuda_build_major();
 
-    // Only generate man pages for release builds or when explicitly requested
+    // Only generate man pages and completions for release builds or when
+    // explicitly requested
     let profile = env::var("PROFILE").unwrap_or_default();
-    let generate = env::var("VOXTYPE_GEN_MANPAGES").is_ok() || profile == "release";
+    let generate_man = env::var("VOXTYPE_GEN_MANPAGES").is_ok() || profile == "release";
+    let generate_completions = env::var("VOXTYPE_GEN_COMPLETIONS").is_ok() || generate_man;
 
-    if !generate {
+    if !generate_man && !generate_completions {
         return Ok(());
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_else(|_| "target".to_string()));
-    let man_dir = out_dir.join("man");
-    fs::create_dir_all(&man_dir)?;
-
     let cmd = Cli::command();
-
-    // Generate main man page (voxtype.1)
-    let man = Man::new(cmd.clone());
-    let mut file = File::create(man_dir.join("voxtype.1"))?;
-    man.render(&mut file)?;
-
-    // Generate man pages for subcommands
-    for subcommand in cmd.get_subcommands() {
-        let name = subcommand.get_name();
-        if name == "help" {
-            continue;
-        }
-
-        let man = Man::new(subcommand.clone());
-        let mut file = File::create(man_dir.join(format!("voxtype-{}.1", name)))?;
-        man.render(&mut file)?;
-
-        // Generate man pages for nested subcommands (e.g., voxtype-setup-gpu)
-        for nested in subcommand.get_subcommands() {
-            let nested_name = nested.get_name();
-            if nested_name == "help" {
-                continue;
-            }
-
-            let man = Man::new(nested.clone());
-            let mut file =
-                File::create(man_dir.join(format!("voxtype-{}-{}.1", name, nested_name)))?;
-            man.render(&mut file)?;
-        }
-    }
 
     // Tell cargo to rerun if CLI definitions change
     println!("cargo:rerun-if-changed=src/cli");
+    println!("cargo:rerun-if-changed=src/config/engines/variants.rs");
 
-    // Print location of generated man pages
-    println!(
-        "cargo:warning=Man pages generated in: {}",
-        man_dir.display()
-    );
+    if generate_man {
+        let man_dir = out_dir.join("man");
+        man::write_man_pages(&cmd, &man_dir)?;
+        println!("cargo:rerun-if-changed=xtask/src/man.rs");
+        println!(
+            "cargo:warning=Man pages generated in: {}",
+            man_dir.display()
+        );
+    }
 
-    expose_cuda_build_major();
+    if generate_completions {
+        let completion_dir = out_dir.join("completions");
+        completions::write_completions(&cmd, &completion_dir)?;
+        println!("cargo:rerun-if-changed=xtask/src/completions.rs");
+        println!(
+            "cargo:warning=Shell completions generated in: {}",
+            completion_dir.display()
+        );
+    }
 
     Ok(())
 }

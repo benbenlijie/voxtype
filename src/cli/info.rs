@@ -4,7 +4,7 @@ use clap::Subcommand;
 
 #[derive(Subcommand)]
 pub enum InfoAction {
-    /// Show installed binary variants and which one is active
+    /// [Deprecated in 2.0] Show single-binary status (2.0 removed 1.x multi-binary variants)
     Variants {
         /// Emit machine-readable JSON instead of human-readable text
         #[arg(long)]
@@ -24,8 +24,9 @@ pub enum InfoAction {
     /// List downloadable models per engine and which are installed
     ///
     /// Every listing runs a cheap integrity check: file sizes against the
-    /// manifest recorded at download time, and the ggml header for whisper
-    /// models. A model that fails is reported as not installed.
+    /// manifest recorded at download time, the ggml header for Whisper, and
+    /// the size and GGUF header for GGUF models. A model that fails is
+    /// reported as not installed.
     Models {
         /// Emit machine-readable JSON instead of human-readable text
         #[arg(long)]
@@ -35,9 +36,9 @@ pub enum InfoAction {
         #[arg(long, value_name = "NAME")]
         engine: Option<String>,
 
-        /// Also hash every file of every installed model against the manifest
-        /// recorded at download time. Thorough and slow: it reads every byte
-        /// of every model, which is minutes for a full models directory.
+        /// Also hash installed models against available publisher checksums
+        /// or recorded manifests. Thorough and slow: it reads every byte of
+        /// every model, which is minutes for a full models directory.
         #[arg(long)]
         verify: bool,
     },
@@ -56,6 +57,36 @@ pub enum InfoAction {
 
     /// List transcription engines and which are compiled into this binary
     Engines {
+        /// Emit machine-readable JSON instead of human-readable text
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List the hosted provider presets for Whisper remote mode
+    ///
+    /// The values `[whisper] remote_provider` accepts, with each preset's
+    /// endpoint, default model, where it looks for its API key, and whether
+    /// one is found (`ready`), judged as if the preset were selected with
+    /// the rest of the current config. Environment variables are read in
+    /// this shell, which may differ from the voxtype service's. The key
+    /// itself is never printed.
+    Presets {
+        /// Emit machine-readable JSON instead of human-readable text
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Recommend the best local model for a language on this machine's hardware
+    ///
+    /// Probes usable accelerators (Vulkan GPUs, Apple Metal, Intel/Hexagon NPUs,
+    /// CPU SIMD) and selects an evidence-backed primary model and working
+    /// fallback from the Voxtype 2.0 model matrix.
+    Recommend {
+        /// Target language code (e.g. en, fr, de, ru, zh, ja, auto).
+        /// Defaults to the configured dictation language or `auto`.
+        #[arg(long, value_name = "CODE")]
+        language: Option<String>,
+
         /// Emit machine-readable JSON instead of human-readable text
         #[arg(long)]
         json: bool,

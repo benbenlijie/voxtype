@@ -33,7 +33,9 @@ impl RemoteSummarizer {
 
     /// Call the remote summarization API
     fn call_api(&self, prompt: &str) -> Result<String, SummaryError> {
-        let client = ureq::AgentBuilder::new().timeout(self.timeout).build();
+        let client = crate::http::agent_builder_for_url(&self.endpoint)
+            .timeout(self.timeout)
+            .build();
 
         #[derive(Serialize)]
         struct SummarizeRequest<'a> {
@@ -62,8 +64,20 @@ impl RemoteSummarizer {
                     SummaryError::Request(e.to_string())
                 }
             }
-            ureq::Error::Status(status, _) => {
-                SummaryError::Request(format!("API returned status {}", status))
+            ureq::Error::Status(status, response) => {
+                let body = response.into_string().unwrap_or_default();
+                let detail = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_string))
+                    .or_else(|| {
+                        let text = body.trim();
+                        (!text.is_empty()).then(|| text.chars().take(300).collect())
+                    })
+                    .unwrap_or_else(|| format!("HTTP {status}"));
+                SummaryError::Backend(format!(
+                    "The remote summarizer at {} returned an error: {detail}",
+                    self.endpoint
+                ))
             }
         })?;
 
@@ -120,7 +134,7 @@ impl Summarizer for RemoteSummarizer {
 
     fn is_available(&self) -> bool {
         // Try a simple health check
-        let client = ureq::AgentBuilder::new()
+        let client = crate::http::agent_builder_for_url(&self.endpoint)
             .timeout(Duration::from_secs(5))
             .build();
 

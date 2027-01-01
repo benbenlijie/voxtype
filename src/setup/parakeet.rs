@@ -4,7 +4,6 @@
 //! `voxtype setup onnx`/`voxtype setup parakeet` CLI.
 
 use super::binary::{self, EngineFamily, Variant};
-use std::path::Path;
 
 /// Parakeet backend variants exposed to existing callers (status formatting,
 /// CLI dispatch). Each maps to one [`Variant`] in the `Onnx` family.
@@ -53,6 +52,7 @@ impl ParakeetBackend {
         self.variant().display()
     }
 
+    #[cfg(test)]
     fn whisper_equivalent(&self) -> Variant {
         match self {
             ParakeetBackend::Avx2 => Variant::WhisperAvx2,
@@ -85,26 +85,7 @@ pub fn detect_available_backends() -> Vec<ParakeetBackend> {
         .collect()
 }
 
-/// Detect which Whisper backend is currently active (legacy helper retained
-/// for `show_status` output).
-fn detect_current_whisper_variant() -> Option<Variant> {
-    binary::active_variant().filter(|v| v.family() == EngineFamily::Whisper)
-}
-
-/// Pick the best ONNX variant for this system.
-fn detect_best_parakeet_backend() -> Option<ParakeetBackend> {
-    // Read the package layout directly rather than `binary::inventory()`,
-    // which lists no variants when this command runs from outside it (the
-    // `/usr/local/bin` wrapper case) even though the switch targets it.
-    let statuses = binary::variant_statuses(
-        Path::new(binary::LIB_DIR),
-        &binary::detect_cpu(),
-        &binary::detect_gpus(),
-        binary::active_variant(),
-    );
-    pick_best_backend(&statuses, detect_cuda_runtime_major())
-}
-
+#[cfg(test)]
 fn pick_best_backend(
     statuses: &[binary::VariantStatus],
     host_cuda: Option<i32>,
@@ -193,179 +174,104 @@ pub fn detect_cuda_runtime_major() -> Option<i32> {
     Some(version / 1000)
 }
 
-/// Print the binary the running daemon executes, as `setup gpu --status`
-/// does. The package path is only what the next launch would use, and it is
-/// wrong when a wrapper or manual install points somewhere else.
-fn print_binary(next_launch: &Path) {
-    let daemon = crate::daemon_status::read_pid_if_alive();
-    match (daemon.and_then(binary::running_binary_path), daemon) {
-        (Some(path), Some(pid)) => println!("  Binary: {} (daemon pid {})", path.display(), pid),
-        _ => println!(
-            "  Binary: {} (next launch, no daemon running)",
-            next_launch.display()
-        ),
+/// How to install cuDNN, which ONNX Runtime's CUDA execution provider links
+/// against (`libcudnn.so.9`) but the CUDA toolkit does not include.
+pub const CUDNN_INSTALL_HINT: &str = "Install cuDNN 9:\n  \
+     Arch: sudo pacman -S cudnn\n  \
+     Debian/Ubuntu/Fedora: install libcudnn9-cuda-12 or libcudnn9-cuda-13 \
+     (matching your voxtype-onnx-cuda variant) from NVIDIA's CUDA repository";
+
+/// Whether `libcudnn.so.9` can be loaded the way ONNX Runtime's CUDA provider
+/// will load it: through the normal library search path, or from the
+/// directory of the running binary, where the provider libraries live.
+pub fn cudnn_available() -> bool {
+    use std::ffi::CString;
+    let beside_binary = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.canonicalize().ok())
+        .and_then(|exe| exe.parent().map(|dir| dir.join("libcudnn.so.9")))
+        .is_some_and(|lib| lib.exists());
+    if beside_binary {
+        return true;
     }
+    ["libcudnn.so.9", "libcudnn.so"].iter().any(|name| {
+        let Ok(cstr) = CString::new(*name) else {
+            return false;
+        };
+        let handle = unsafe { libc::dlopen(cstr.as_ptr(), libc::RTLD_LAZY) };
+        if handle.is_null() {
+            return false;
+        }
+        unsafe { libc::dlclose(handle) };
+        true
+    })
+}
+
+/// Check for cuDNN before registering the CUDA execution provider. Without
+/// it ONNX Runtime prints a raw "libcudnn.so.9: cannot open shared object
+/// file" and silently runs on CPU; this says so plainly, once per process,
+/// with the fix. Returns whether the CUDA provider can load.
+pub fn cudnn_present_or_warn() -> bool {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let present = cudnn_available();
+    if !present {
+        WARNED.call_once(|| {
+            tracing::error!(
+                "CUDA is installed but cuDNN (libcudnn.so.9) is missing, so the CUDA \
+                 execution provider cannot load: falling back to CPU. {}",
+                CUDNN_INSTALL_HINT
+            );
+        });
+    }
+    present
 }
 
 pub fn show_status() {
-    println!("=== Voxtype ONNX Engine Status ===\n");
-
-    if is_parakeet_active() {
-        if let Some(backend) = detect_current_parakeet_backend() {
-            println!("Active engine: Parakeet");
-            println!("  Backend: {}", backend.display_name());
-            print_binary(&Path::new(binary::LIB_DIR).join(backend.variant().binary_name()));
-        }
-    } else {
-        println!("Active engine: Whisper");
-        if let Some(variant) = detect_current_whisper_variant() {
-            print_binary(&Path::new(binary::LIB_DIR).join(variant.binary_name()));
-        }
-    }
-
-    println!("\nAvailable ONNX backends:");
-    let available = detect_available_backends();
-    let current = detect_current_parakeet_backend();
-
-    if available.is_empty() {
-        println!("  No ONNX binaries installed.");
-        println!("\n  Install an ONNX-enabled voxtype package to use this feature.");
-    } else {
-        for backend in [
-            ParakeetBackend::Avx2,
-            ParakeetBackend::Avx512,
-            ParakeetBackend::Cuda12,
-            ParakeetBackend::Cuda13,
-            ParakeetBackend::Cuda,
-            ParakeetBackend::Migraphx,
-            ParakeetBackend::Custom,
-        ] {
-            let installed = available.contains(&backend);
-            let active = current == Some(backend);
-            let status = if active {
-                "active"
-            } else if installed {
-                "installed"
-            } else {
-                "not installed"
-            };
-            println!("  {} - {}", backend.display_name(), status);
-        }
-    }
-
-    // GPU detection for CUDA/MIGraphX
+    println!("=== Voxtype 2.0 Single-Binary Backend Status ===\n");
+    println!("Voxtype 2.0 runs as a single unified binary using native GGUF and Whisper models.");
+    println!("ONNX Runtime engines and multi-binary variant switching were removed in 2.0.");
     println!();
-    let gpus = binary::detect_gpus();
-    let cpu = binary::detect_cpu();
-    if gpus.nvidia {
-        println!("NVIDIA GPU: detected");
-    }
-    if gpus.amd {
-        println!("AMD GPU: detected");
-    }
-    if !gpus.nvidia && !gpus.amd {
-        println!("GPU: not detected");
-    }
-    if (gpus.nvidia || gpus.amd) && !cpu.avx512 {
-        println!("\nNote: ONNX GPU binaries (CUDA/MIGraphX) require AVX-512 CPU support.");
-        println!("  Your CPU supports AVX2 only. Use ONNX (AVX2) for CPU-based inference,");
-        println!("  or use the Whisper engine with Vulkan for GPU acceleration.");
+
+    let legacy = super::legacy_cleanup::inspect(&super::legacy_cleanup::SystemPaths::live());
+    if legacy.is_empty() {
+        println!("No leftover 1.x ONNX/multi-binary artifacts found.");
+    } else {
+        println!(
+            "Leftover 1.x multi-binary/shim artifacts detected ({}):",
+            legacy.artifacts.len()
+        );
+        for item in &legacy.artifacts {
+            println!("  - {}", item.detail);
+        }
+        println!("\nClean up with: voxtype setup migrate --cleanup-binaries");
     }
 
-    println!();
-    if !is_parakeet_active() && !available.is_empty() {
-        println!("To enable ONNX engines:");
-        println!("  sudo voxtype setup onnx --enable");
-    } else if is_parakeet_active() {
-        println!("To switch back to Whisper:");
-        println!("  sudo voxtype setup onnx --disable");
-    }
+    println!("\nTo switch to native Parakeet GGUF or migrate 1.x ONNX configs:");
+    println!("  voxtype setup migrate");
+    println!("  voxtype config set engine parakeet");
 }
 
 pub fn enable() -> anyhow::Result<()> {
-    let available = detect_available_backends();
-    if available.is_empty() {
-        anyhow::bail!(
-            "No ONNX binaries installed.\n\
-             Install an ONNX-enabled voxtype package first."
-        );
-    }
-
-    if is_parakeet_active() {
-        println!("ONNX engine is already enabled.");
-        if let Some(backend) = detect_current_parakeet_backend() {
-            println!("  Current backend: {}", backend.display_name());
-        }
-        return Ok(());
-    }
-
-    let backend = detect_best_parakeet_backend()
-        .ok_or_else(|| anyhow::anyhow!("No suitable ONNX backend found"))?;
-
-    binary::switch_to(backend.variant())?;
-
-    if super::systemd::regenerate_service_file()? {
-        println!("Updated systemd service to use ONNX backend.");
-    }
-
-    println!("Switched to {} backend.", backend.display_name());
-    println!();
-    println!("Restart voxtype to use ONNX engines:");
-    println!("  systemctl --user restart voxtype");
-
-    Ok(())
+    anyhow::bail!(
+        "`voxtype setup onnx --enable` is retired in voxtype 2.0.\n\
+         ONNX Runtime was removed in favor of native GGUF inference built into the single voxtype binary.\n\
+         Run `voxtype setup migrate` to upgrade an ONNX config to 2.0 GGUF, or `voxtype config set engine parakeet`."
+    )
 }
 
 pub fn disable() -> anyhow::Result<()> {
-    if !is_parakeet_active() {
-        println!("ONNX engine is not currently enabled (already using Whisper).");
-        return Ok(());
-    }
-
-    let preferred = detect_current_parakeet_backend()
-        .map(|b| b.whisper_equivalent())
-        .unwrap_or(Variant::WhisperAvx2);
-
-    let installed = binary::enumerate_installed();
-    let target = if installed.contains(&preferred) {
-        preferred
-    } else {
-        // Fall back to any installed Whisper variant in this preference order.
-        let order = [
-            Variant::WhisperAvx512,
-            Variant::WhisperAvx2,
-            Variant::WhisperVulkan,
-            Variant::WhisperNative,
-        ];
-        let chosen = order
-            .iter()
-            .find(|v| installed.contains(v))
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("No Whisper backend found to switch to"))?;
-        if chosen != preferred {
-            eprintln!(
-                "Note: {} not found, using {} instead",
-                preferred.binary_name(),
-                chosen.binary_name()
-            );
-        }
-        chosen
-    };
-
-    binary::switch_to(target)?;
-
-    if super::systemd::regenerate_service_file()? {
-        println!("Updated systemd service to use Whisper backend.");
-    }
-
     println!(
-        "Switched to Whisper ({}) backend.",
-        target.binary_name().trim_start_matches("voxtype-")
+        "`voxtype setup onnx --disable` is retired in voxtype 2.0 (there is no ONNX binary to switch off)."
     );
-    println!();
-    println!("Restart voxtype to use Whisper:");
-    println!("  systemctl --user restart voxtype");
-
+    println!("To switch your configured engine to Whisper:");
+    println!("  voxtype config set engine whisper");
+    let legacy = super::legacy_cleanup::inspect(&super::legacy_cleanup::SystemPaths::live());
+    if !legacy.is_empty() {
+        println!(
+            "\nFound {} leftover 1.x artifact(s); clean them up with: voxtype setup migrate --cleanup-binaries",
+            legacy.artifacts.len()
+        );
+    }
     Ok(())
 }
 
@@ -449,7 +355,11 @@ mod tests {
         binary::variant_statuses(
             dir.path(),
             &binary::Cpu { avx2: true, avx512 },
-            &binary::Gpus { nvidia, amd },
+            &binary::Gpus {
+                nvidia,
+                amd,
+                intel: false,
+            },
             Some(Variant::WhisperAvx512),
         )
     }

@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as ShellTheme
 import qs.Ui
 
 // Whether transcription is actually running on the GPU, from `voxtype info accel
@@ -27,16 +28,19 @@ Item {
   readonly property bool isGpu: accelState === "gpu"
   readonly property bool isFallback: accelState === "cpu-fallback"
   readonly property bool isCpuOnly: accelState === "cpu-only"
+  readonly property bool isSimdCpu: isCpuOnly && (
+    backend === "neon-i8mm" ||
+    backend === "neon-dotprod" ||
+    backend === "neon" ||
+    backend === "avx512" ||
+    backend === "avx2"
+  )
   readonly property bool known: isGpu || isFallback || isCpuOnly
 
-  // A chip for the two states worth drawing attention to; plain muted text for
-  // the ordinary one.
-  readonly property bool chipped: isGpu || isFallback
+  readonly property bool chipped: isGpu || isFallback || isSimdCpu
 
-  readonly property color tint: isFallback ? Color.urgent : Color.accent
+  readonly property color tint: isFallback ? ShellTheme.Color.urgent : ShellTheme.Color.accent
 
-  // The contract's backend names are lowercase; these are how they are written.
-  // Anything unrecognised is shown as reported rather than dropped.
   function backendLabel(name) {
     var raw = String(name || "")
     if (raw === "") return ""
@@ -44,6 +48,11 @@ Item {
     if (raw === "cuda") return "CUDA"
     if (raw === "migraphx") return "MIGraphX"
     if (raw === "metal") return "Metal"
+    if (raw === "neon-i8mm") return "NEON i8mm"
+    if (raw === "neon-dotprod") return "NEON dotprod"
+    if (raw === "neon") return "NEON"
+    if (raw === "avx512") return "AVX-512"
+    if (raw === "avx2") return "AVX2"
     return raw
   }
 
@@ -53,6 +62,7 @@ Item {
       return backendText === "" ? "GPU" : "GPU · " + backendText
     }
     if (root.isFallback) return "CPU fallback"
+    if (root.isSimdCpu) return "CPU · " + root.backendLabel(root.backend)
     if (root.isCpuOnly) return "CPU"
     return ""
   }
@@ -88,8 +98,8 @@ Item {
     anchors.centerIn: parent
     text: root.label
     color: root.isFallback
-      ? Color.urgent
-      : (root.isGpu ? Color.foreground : Qt.darker(Color.foreground, 1.5))
+      ? ShellTheme.Color.urgent
+      : ((root.isGpu || root.isSimdCpu) ? ShellTheme.Color.foreground : Qt.darker(ShellTheme.Color.foreground, 1.5))
     font.family: Style.font.family
     font.pixelSize: Style.font.caption
     font.bold: root.isFallback
@@ -121,9 +131,9 @@ Item {
     anchors.left: parent.left
     width: evidenceLabel.implicitWidth + Style.spacing.controlPaddingX * 2
     height: evidenceLabel.implicitHeight + Style.spacing.controlPaddingY * 2
-    color: Qt.rgba(Color.tooltip.background.r, Color.tooltip.background.g,
-                   Color.tooltip.background.b, 1.0)
-    border.color: Color.tooltip.border
+    color: Qt.rgba(ShellTheme.Color.tooltip.background.r, ShellTheme.Color.tooltip.background.g,
+                   ShellTheme.Color.tooltip.background.b, 1.0)
+    border.color: ShellTheme.Color.tooltip.border
     border.width: Math.max(1, Style.normalBorderWidth)
     radius: Style.cornerRadius
 
@@ -131,7 +141,7 @@ Item {
       id: evidenceLabel
       anchors.centerIn: parent
       text: root.evidenceText
-      color: Color.tooltip.text
+      color: ShellTheme.Color.tooltip.text
       font.family: Style.font.family
       font.pixelSize: Style.font.caption
     }

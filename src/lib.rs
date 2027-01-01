@@ -68,39 +68,69 @@
 //!                                   └──────────────┘
 //! ```
 
+pub mod advisor;
 pub mod audio;
+pub mod calibration;
 pub mod cli;
+pub mod cloud;
 pub mod config;
 pub mod config_set;
 pub mod cpu;
 pub mod daemon;
 pub mod daemon_status;
+pub mod dictate;
 pub mod eager;
 pub mod error;
+pub mod failed_recording;
+pub mod failure_notice;
+pub mod first_run;
+pub mod gpu_quarantine;
+pub mod history;
 #[cfg(target_os = "linux")]
 pub mod hotkey;
 #[cfg(target_os = "macos")]
 pub mod hotkey_macos;
+pub mod http;
+pub mod language_selection;
+pub mod llm;
+pub mod logging;
 pub mod meeting;
+pub mod meeting_offer;
 #[cfg(target_os = "macos")]
 pub mod menubar;
 pub mod model_catalog;
 pub mod model_manager;
+pub mod model_selection;
+pub mod model_upgrade;
 pub mod notification;
 pub mod osd;
 pub mod output;
+pub mod process_identity;
+pub mod recommend;
+pub mod settings_view;
 pub mod setup;
 pub mod state;
 pub mod status_json;
+pub mod stt_api;
+#[cfg(all(test, unix))]
+pub(crate) mod test_support;
 pub mod text;
 pub mod transcribe;
+#[cfg(target_os = "linux")]
+pub mod tray;
+pub mod trigger_watch;
 pub mod tui;
 pub mod vad;
+pub mod window;
 
 pub use cli::{
-    Cli, Commands, CompositorType, ConfigAction, InfoAction, MeetingAction, OutputModeOverride,
-    RecordAction, SetupAction,
+    AdviseAction, AssistantAction, CalendarAction, Cli, CloudAction, Commands, CompositorType,
+    ConfigAction, DictateAction, DictateOutputMode, DictateStartArgs, HistoryAction, InfoAction,
+    MeetingAction, OsdAction, OutputModeOverride, RecordAction, SetupAction, TodoistAction,
 };
 pub use config::Config;
+// At the crate root so `src/cli/` names it as `crate::TranscriptionEngine`,
+// which also resolves when build.rs and xtask include that module alone.
+pub use config::TranscriptionEngine;
 pub use daemon::Daemon;
 pub use error::{Result, VoxtypeError};

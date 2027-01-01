@@ -42,7 +42,9 @@
 //! ## Requirements
 //!
 //! - dotool installed (https://sr.ht/~geb/dotool/)
-//! - User in 'input' group for uinput access
+//! - Write access to /dev/uinput, preferably through a dedicated `uinput`
+//!   group rather than `input`, which would also expose every keystroke
+//!   (docs/USER_MANUAL.md, "Giving dotool and ydotool access to uinput")
 //! - DOTOOL_XKB_LAYOUT set (on dotoold for the fixed-layout fast path, or in
 //!   voxtype config for direct dotool fallback) for non-US keyboard layouts,
 //!   with the matching desktop layout active
@@ -51,9 +53,12 @@ use super::TextOutput;
 use crate::error::OutputError;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+static SLOW_PATH_WARNING_EMITTED: OnceLock<()> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DotoolInvocation {
@@ -89,6 +94,9 @@ pub struct DotoolOutput {
     xkb_layout: Option<String>,
     /// Keyboard layout variant (e.g., "nodeadkeys")
     xkb_variant: Option<String>,
+    /// Send Shift+Enter rather than Enter for embedded newlines. Chat clients
+    /// generally treat a bare Enter as "send".
+    shift_enter_newlines: bool,
 }
 
 impl DotoolOutput {
@@ -100,10 +108,12 @@ impl DotoolOutput {
         append_text: Option<String>,
         xkb_layout: Option<String>,
         xkb_variant: Option<String>,
+        shift_enter_newlines: bool,
     ) -> Self {
         if let Some(ref layout) = xkb_layout {
             tracing::debug!("dotool: using keyboard layout '{}'", layout);
         }
+        Self::maybe_warn_slow_path(xkb_layout.as_deref(), xkb_variant.as_deref());
         Self {
             type_delay_ms,
             pre_type_delay_ms,
@@ -111,6 +121,7 @@ impl DotoolOutput {
             append_text,
             xkb_layout,
             xkb_variant,
+            shift_enter_newlines,
         }
     }
 
@@ -127,20 +138,58 @@ impl DotoolOutput {
     /// kernel returns ENXIO from a non-blocking write-open in that case,
     /// so we cleanly fall back to direct `dotool`.
     fn daemon_pipe_path() -> Option<PathBuf> {
-        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
         let path = std::env::var("DOTOOL_PIPE")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/tmp/dotool-pipe"));
-        let meta = std::fs::metadata(&path).ok()?;
-        if !meta.file_type().is_fifo() {
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        let expected_uid = unsafe { libc::geteuid() };
+        if !meta.file_type().is_fifo() || (meta.uid() != expected_uid && meta.uid() != 0) {
+            tracing::warn!(
+                "Ignoring untrusted dotool FIFO {} (uid {}, mode {:o})",
+                path.display(),
+                meta.uid(),
+                meta.mode()
+            );
             return None;
         }
-        std::fs::OpenOptions::new()
+
+        let pipe = std::fs::OpenOptions::new()
             .write(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)
             .ok()?;
+        let opened = pipe.metadata().ok()?;
+        if !opened.file_type().is_fifo()
+            || (opened.uid() != expected_uid && opened.uid() != 0)
+            || opened.dev() != meta.dev()
+            || opened.ino() != meta.ino()
+        {
+            tracing::warn!("Dotool FIFO changed while it was being validated");
+            return None;
+        }
         Some(path)
+    }
+
+    /// Emit a visible configuration warning when XKB overrides force the slow direct-dotool path.
+    fn maybe_warn_slow_path(xkb_layout: Option<&str>, xkb_variant: Option<&str>) {
+        if SLOW_PATH_WARNING_EMITTED.get().is_some() {
+            return;
+        }
+
+        if (xkb_layout.is_some() || xkb_variant.is_some()) && Self::daemon_pipe_path().is_some() {
+            let _ = SLOW_PATH_WARNING_EMITTED.get_or_init(|| {
+                if xkb_variant.is_some() {
+                    tracing::warn!(
+                        "dotool configuration warning: XKB variant override detected while dotoold is running; dotoolc cannot receive per-call layout/variant hints, so voxtype will use direct dotool (~750ms vs ~3ms per output). If a fixed layout without variants is enough, configure DOTOOL_XKB_LAYOUT on dotoold and remove voxtype's dotool XKB override; otherwise this slowdown is expected."
+                    );
+                } else {
+                    tracing::warn!(
+                        "dotool configuration warning: XKB layout override detected while dotoold is running; voxtype will use direct dotool (~750ms vs ~3ms per output). For the fast path, move DOTOOL_XKB_LAYOUT to dotoold's service environment and remove voxtype's dotool XKB layout override."
+                    );
+                }
+            });
+        }
     }
 
     fn build_commands(&self, text: &str) -> String {
@@ -152,13 +201,16 @@ impl DotoolOutput {
             commands.push_str(&format!("typehold {}\n", self.type_delay_ms));
         }
 
-        // Type the text
-        // Note: dotool's type command takes text on the same line
-        commands.push_str(&format!("type {}\n", text));
+        let newline_key = if self.shift_enter_newlines {
+            "key shift+enter\n"
+        } else {
+            "key enter\n"
+        };
+        Self::push_type_commands(&mut commands, text, newline_key);
 
         // Append text if configured (e.g., a space to separate sentences)
         if let Some(ref append) = self.append_text {
-            commands.push_str(&format!("type {}\n", append));
+            Self::push_type_commands(&mut commands, append, newline_key);
         }
 
         // Send Enter key if auto_submit is enabled
@@ -167,6 +219,29 @@ impl DotoolOutput {
         }
 
         commands
+    }
+
+    /// Frame text for dotool's line-oriented command protocol.
+    ///
+    /// Every user-controlled line receives its own `type` prefix. Without
+    /// that framing, a newline followed by `key ...` or another dotool verb
+    /// becomes a command rather than text. Treat CRLF and lone CR as newlines
+    /// too: remote engines and replacement rules can produce either form.
+    fn push_type_commands(commands: &mut String, text: &str, newline_key: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut lines = normalized.split('\n').peekable();
+        while let Some(line) = lines.next() {
+            // A blank line still needs its keypress, but `type ` with nothing
+            // after it is not a useful command.
+            if !line.is_empty() {
+                commands.push_str("type ");
+                commands.push_str(line);
+                commands.push('\n');
+            }
+            if lines.peek().is_some() {
+                commands.push_str(newline_key);
+            }
+        }
     }
 
     fn has_xkb_override(&self) -> bool {
@@ -286,7 +361,8 @@ impl TextOutput for DotoolOutput {
             // Check for common errors
             if stderr.contains("uinput") || stderr.contains("permission") {
                 return Err(OutputError::InjectionFailed(format!(
-                    "{}: uinput permission denied. Is user in 'input' group?",
+                    "{}: no write access to /dev/uinput. Grant it with a dedicated uinput \
+                     group (docs/USER_MANUAL.md, \"Giving dotool and ydotool access to uinput\").",
                     invocation.binary
                 )));
             }
@@ -306,14 +382,7 @@ impl TextOutput for DotoolOutput {
 
     async fn is_available(&self) -> bool {
         // Check if dotool exists in PATH
-        Command::new("which")
-            .arg("dotool")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false)
+        super::on_path("dotool")
     }
 
     fn name(&self) -> &'static str {
@@ -323,11 +392,50 @@ impl TextOutput for DotoolOutput {
 
 #[cfg(test)]
 mod tests {
+
+    fn driver(shift_enter: bool) -> DotoolOutput {
+        DotoolOutput::new(0, 0, false, None, None, None, shift_enter)
+    }
+
+    /// #530: dotool's protocol is line-based, so a newline inside the text
+    /// terminated the type command and everything after it was parsed as
+    /// further commands and dropped. Spoken "new line" punctuation made this
+    /// a routine failure, not an edge case.
+    #[test]
+    fn newlines_become_separate_type_commands() {
+        let cmds = driver(false).build_commands("Test 1\nTest 2\nTest 3");
+        assert_eq!(
+            cmds,
+            "type Test 1\nkey enter\ntype Test 2\nkey enter\ntype Test 3\n"
+        );
+    }
+
+    /// Chat clients treat a bare Enter as send, which is what
+    /// shift_enter_newlines exists for. dotool never received the setting.
+    #[test]
+    fn shift_enter_is_used_when_configured() {
+        let cmds = driver(true).build_commands("one\ntwo");
+        assert_eq!(cmds, "type one\nkey shift+enter\ntype two\n");
+    }
+
+    /// A blank line still needs its keypress, but an empty type command is
+    /// not a useful thing to send.
+    #[test]
+    fn blank_lines_emit_the_keypress_without_an_empty_type() {
+        let cmds = driver(false).build_commands("a\n\nb");
+        assert_eq!(cmds, "type a\nkey enter\nkey enter\ntype b\n");
+    }
+
+    /// The overwhelmingly common case must be unchanged.
+    #[test]
+    fn single_line_text_is_one_type_command() {
+        assert_eq!(driver(false).build_commands("hello"), "type hello\n");
+    }
     use super::*;
 
     #[test]
     fn test_new() {
-        let output = DotoolOutput::new(10, 0, false, None, Some("de".to_string()), None);
+        let output = DotoolOutput::new(10, 0, false, None, Some("de".to_string()), None, false);
         assert_eq!(output.type_delay_ms, 10);
         assert_eq!(output.pre_type_delay_ms, 0);
         assert!(!output.auto_submit);
@@ -336,14 +444,14 @@ mod tests {
 
     #[test]
     fn build_commands_basic() {
-        let output = DotoolOutput::new(0, 0, false, None, None, None);
+        let output = DotoolOutput::new(0, 0, false, None, None, None, false);
         let cmds = output.build_commands("Hello world");
         assert_eq!(cmds, "type Hello world\n");
     }
 
     #[test]
     fn build_commands_with_delay() {
-        let output = DotoolOutput::new(17, 0, false, None, None, None);
+        let output = DotoolOutput::new(17, 0, false, None, None, None, false);
         let cmds = output.build_commands("Test");
         assert!(cmds.contains("typedelay 17"));
         assert!(cmds.contains("typehold 17"));
@@ -352,14 +460,14 @@ mod tests {
 
     #[test]
     fn build_commands_auto_submit_appends_enter() {
-        let output = DotoolOutput::new(0, 0, true, None, None, None);
+        let output = DotoolOutput::new(0, 0, true, None, None, None, false);
         let cmds = output.build_commands("hi");
         assert!(cmds.contains("key enter"));
     }
 
     #[test]
     fn build_commands_appends_text_before_enter() {
-        let output = DotoolOutput::new(0, 0, true, Some(".".to_string()), None, None);
+        let output = DotoolOutput::new(0, 0, true, Some(".".to_string()), None, None, false);
         let cmds = output.build_commands("hi");
         let dot_pos = cmds.find("type .\n").unwrap();
         let enter_pos = cmds.find("key enter\n").unwrap();
@@ -367,8 +475,45 @@ mod tests {
     }
 
     #[test]
+    fn transcription_lines_cannot_inject_dotool_commands() {
+        let output = DotoolOutput::new(0, 0, false, None, None, None, false);
+        let cmds = output.build_commands("hello\nkey ctrl+alt+t\r\ntype payload\rkey enter");
+
+        assert_eq!(
+            cmds,
+            concat!(
+                "type hello\n",
+                "key enter\n",
+                "type key ctrl+alt+t\n",
+                "key enter\n",
+                "type type payload\n",
+                "key enter\n",
+                "type key enter\n",
+            )
+        );
+    }
+
+    #[test]
+    fn appended_text_cannot_inject_dotool_commands() {
+        let output = DotoolOutput::new(
+            0,
+            0,
+            false,
+            Some(".\nkey ctrl+alt+t".to_string()),
+            None,
+            None,
+            true,
+        );
+
+        assert_eq!(
+            output.build_commands("hi"),
+            "type hi\ntype .\nkey shift+enter\ntype key ctrl+alt+t\n"
+        );
+    }
+
+    #[test]
     fn choose_invocation_uses_dotoolc_when_daemon_available_without_xkb_override() {
-        let output = DotoolOutput::new(0, 0, false, None, None, None);
+        let output = DotoolOutput::new(0, 0, false, None, None, None, false);
         let invocation = output.choose_invocation(Some(PathBuf::from("/tmp/dotool-pipe")));
 
         assert_eq!(invocation.binary, "dotoolc");
@@ -379,7 +524,7 @@ mod tests {
 
     #[test]
     fn choose_invocation_bypasses_daemon_when_layout_override_is_set() {
-        let output = DotoolOutput::new(0, 0, false, None, Some("ru".to_string()), None);
+        let output = DotoolOutput::new(0, 0, false, None, Some("ru".to_string()), None, false);
         let invocation = output.choose_invocation(Some(PathBuf::from("/tmp/dotool-pipe")));
 
         assert_eq!(invocation.binary, "dotool");
@@ -390,7 +535,8 @@ mod tests {
 
     #[test]
     fn choose_invocation_bypasses_daemon_when_variant_override_is_set() {
-        let output = DotoolOutput::new(0, 0, false, None, None, Some("phonetic".to_string()));
+        let output =
+            DotoolOutput::new(0, 0, false, None, None, Some("phonetic".to_string()), false);
         let invocation = output.choose_invocation(Some(PathBuf::from("/tmp/dotool-pipe")));
 
         assert_eq!(invocation.binary, "dotool");
@@ -434,5 +580,44 @@ mod tests {
     fn daemon_pipe_detection_respects_env_var() {
         let _guard = DotoolPipeEnvGuard::set("/nonexistent/dotool-pipe-test");
         assert!(DotoolOutput::daemon_pipe_path().is_none());
+    }
+
+    #[test]
+    fn daemon_pipe_detection_accepts_an_owned_fifo_with_a_reader() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dotool-pipe");
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let _guard = DotoolPipeEnvGuard::set(path.to_str().unwrap());
+
+        assert_eq!(DotoolOutput::daemon_pipe_path(), Some(path));
+    }
+
+    #[test]
+    fn daemon_pipe_detection_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let path = dir.path().join("dotool-pipe");
+        std::fs::write(&target, "not a pipe").unwrap();
+        std::os::unix::fs::symlink(target, &path).unwrap();
+        let _guard = DotoolPipeEnvGuard::set(path.to_str().unwrap());
+
+        assert!(DotoolOutput::daemon_pipe_path().is_none());
+    }
+
+    #[test]
+    fn maybe_warn_slow_path_does_not_panic() {
+        let _guard = DotoolPipeEnvGuard::set("/nonexistent/dotool-pipe-test");
+        DotoolOutput::maybe_warn_slow_path(None, None);
+        DotoolOutput::maybe_warn_slow_path(Some("us"), None);
     }
 }

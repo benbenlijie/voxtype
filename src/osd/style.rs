@@ -15,8 +15,8 @@ use crate::osd::config::{
     OsdConfig, OsdFrameConfig, OsdLayout, OsdPackageManifest, OsdPaletteSource, OsdPosition,
     OsdVisualConfig,
 };
-use crate::osd::theme;
 use crate::osd::visual::{Color, Palette};
+use crate::osd::{shell_style, theme};
 
 const PACKAGE_MANIFEST: &str = "voxtype-osd.toml";
 /// System-wide package directory populated by distro packages; user paths
@@ -29,6 +29,8 @@ pub struct RuntimeOsdStyle {
     pub style: String,
     pub palette: OsdPaletteSource,
     pub layout: OsdLayout,
+    /// Size multiplier for the host card; see `OsdConfig::card_scale`.
+    pub card_scale: f32,
     pub position: OsdPosition,
     pub margin_px: u32,
     pub top_margin: f32,
@@ -38,6 +40,9 @@ pub struct RuntimeOsdStyle {
     pub colors: BTreeMap<String, String>,
     pub frame: OsdFrameConfig,
     pub visual: OsdVisualConfig,
+    /// Only the opt-in shell layout reads Omarchy's popup tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<shell_style::ShellStyle>,
 }
 
 /// Resolve an OSD style from config and optional CLI/env override.
@@ -68,6 +73,12 @@ pub fn resolve_runtime_style(
         .as_ref()
         .and_then(|m| m.layout)
         .unwrap_or(osd.layout);
+    // Below 0.5 the strip layouts' fixed-size icon and padding no longer fit.
+    let card_scale = if osd.card_scale.is_finite() {
+        osd.card_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
     let frame = manifest
         .as_ref()
         .and_then(|m| m.frame.clone())
@@ -100,10 +111,13 @@ pub fn resolve_runtime_style(
         }
     }
 
+    let shell = (layout == OsdLayout::Shell).then(|| shell_style::load(&colors));
+
     Ok(RuntimeOsdStyle {
         style: style_name,
         palette: palette_source,
         layout,
+        card_scale,
         position: osd.position,
         margin_px: osd.margin_px,
         top_margin: osd.top_margin,
@@ -113,6 +127,7 @@ pub fn resolve_runtime_style(
         colors,
         frame,
         visual,
+        shell,
     })
 }
 
@@ -166,7 +181,18 @@ where
     if style.palette != OsdPaletteSource::Omarchy {
         return None;
     }
-    theme::watch_current_theme(on_change)
+    if style.layout == OsdLayout::Shell {
+        let mut dirs = theme::omarchy_current_dirs();
+        if let Some(home) = dirs::home_dir() {
+            let overrides = home.join(".config/omarchy");
+            if overrides.is_dir() {
+                dirs.push(overrides);
+            }
+        }
+        theme::watch_omarchy_dirs(dirs, theme::THEME_DEBOUNCE, on_change)
+    } else {
+        theme::watch_current_theme(on_change)
+    }
 }
 
 /// Atomic write: the Quickshell FileView reloads this file on change, so a
@@ -197,11 +223,20 @@ fn write_style_file(path: &Path, json: &str) -> Result<(), VoxtypeError> {
     fs::rename(&tmp, path).map_err(write_err)
 }
 
+/// Environment variable that moves the OSD runtime files (the resolved style
+/// JSON) into a directory of the caller's choosing. `voxtype osd preview` sets
+/// it so a sample never overwrites the style file a live OSD is reading.
+pub const RUNTIME_DIR_ENV: &str = "VOXTYPE_OSD_RUNTIME_DIR";
+
 fn runtime_dir() -> PathBuf {
-    std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
-        .join("voxtype")
+    runtime_dir_from(std::env::var_os(RUNTIME_DIR_ENV))
+}
+
+fn runtime_dir_from(override_dir: Option<std::ffi::OsString>) -> PathBuf {
+    match override_dir.filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => crate::config::Config::runtime_dir(),
+    }
 }
 
 fn resolve_package_dir(
@@ -243,10 +278,12 @@ fn resolve_package_dir(
 /// Expand a leading `~` component to the user's home directory so config
 /// values like `plugin_path = "~/.config/voxtype/osd/my-style"` work.
 fn expand_tilde(path: &Path) -> PathBuf {
-    if let Ok(stripped) = path.strip_prefix("~") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(stripped);
-        }
+    expand_tilde_in(path, dirs::home_dir().as_deref())
+}
+
+fn expand_tilde_in(path: &Path, home: Option<&Path>) -> PathBuf {
+    if let (Ok(stripped), Some(home)) = (path.strip_prefix("~"), home) {
+        return home.join(stripped);
     }
     path.to_path_buf()
 }
@@ -266,6 +303,24 @@ fn candidate_package_dirs_with_system(name: &str, system_dir: &Path) -> Vec<Path
         .collect()
 }
 
+/// Where the user's directories are. Read from the environment once, so the
+/// search order can be tested without depending on (or changing) `HOME`.
+struct UserDirs {
+    home: Option<PathBuf>,
+    xdg_config: Option<String>,
+    xdg_data: Option<String>,
+}
+
+impl UserDirs {
+    fn from_env() -> Self {
+        Self {
+            home: dirs::home_dir(),
+            xdg_config: std::env::var("XDG_CONFIG_HOME").ok(),
+            xdg_data: std::env::var("XDG_DATA_HOME").ok(),
+        }
+    }
+}
+
 /// Package search roots in priority order: user config, user data, then the
 /// system directory, so a user copy always shadows a shipped package. Shared
 /// by per-name resolution and [`list_installed_styles`] so the two can't
@@ -274,27 +329,50 @@ fn package_roots_with_system(system_dir: &Path) -> Vec<PathBuf> {
     user_then_system_roots("osd", system_dir)
 }
 
-/// `voxtype/<subdir>` under user config, then user data, then `system_dir`.
-/// Style packages (`osd`) and OSD recipes (`osd-recipes`) share this order so
-/// a user copy of either always shadows the shipped one.
+/// `voxtype/<subdir>` under user config, then user data, then the running
+/// binary's `<prefix>/share/voxtype/<subdir>` (when relocatable, e.g. inside an
+/// AppImage), then `system_dir`. Style packages (`osd`) and OSD recipes
+/// (`osd-recipes`) share this order so a user copy of either always shadows
+/// the shipped one.
 pub(crate) fn user_then_system_roots(subdir: &str, system_dir: &Path) -> Vec<PathBuf> {
+    user_then_system_roots_with_prefix(
+        subdir,
+        system_dir,
+        &UserDirs::from_env(),
+        crate::setup::exe_prefix().as_deref(),
+    )
+}
+
+#[cfg(test)]
+fn user_then_system_roots_in(subdir: &str, system_dir: &Path, user: &UserDirs) -> Vec<PathBuf> {
+    user_then_system_roots_with_prefix(subdir, system_dir, user, None)
+}
+
+fn user_then_system_roots_with_prefix(
+    subdir: &str,
+    system_dir: &Path,
+    user: &UserDirs,
+    exe_prefix: Option<&Path>,
+) -> Vec<PathBuf> {
     let rel = Path::new("voxtype").join(subdir);
     let mut roots = Vec::new();
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            roots.push(PathBuf::from(xdg).join(&rel));
-        }
+    if let Some(xdg) = user.xdg_config.as_deref().filter(|x| !x.is_empty()) {
+        roots.push(PathBuf::from(xdg).join(&rel));
     }
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = &user.home {
         roots.push(home.join(".config").join(&rel));
     }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            roots.push(PathBuf::from(xdg).join(&rel));
-        }
+    if let Some(xdg) = user.xdg_data.as_deref().filter(|x| !x.is_empty()) {
+        roots.push(PathBuf::from(xdg).join(&rel));
     }
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = &user.home {
         roots.push(home.join(".local/share").join(&rel));
+    }
+    if let Some(prefix) = exe_prefix.filter(|p| *p != Path::new("/usr")) {
+        let bundled = prefix.join("share/voxtype").join(subdir);
+        if bundled != system_dir && !roots.contains(&bundled) {
+            roots.push(bundled);
+        }
     }
     roots.push(system_dir.to_path_buf());
     roots
@@ -319,7 +397,7 @@ pub fn list_installed_styles() -> Vec<InstalledStyle> {
     list_installed_styles_in(&package_roots_with_system(Path::new(SYSTEM_PACKAGE_DIR)))
 }
 
-fn list_installed_styles_in(roots: &[PathBuf]) -> Vec<InstalledStyle> {
+pub(crate) fn list_installed_styles_in(roots: &[PathBuf]) -> Vec<InstalledStyle> {
     // "default" never resolves to a package (resolve_package_dir returns the
     // built-in renderer before searching), so a package dir named "default"
     // is unreachable and deliberately not listed.
@@ -411,6 +489,16 @@ fn semantic_colors(p: Palette) -> BTreeMap<String, String> {
         "idle".to_string(),
         color_to_css(p.foreground.with_alpha(0.75)),
     );
+    // Custom packages use these decorative roles too. Derive them from
+    // the selected palette so forcing Omarchy never leaves cyan/amber
+    // package fallbacks behind (notably Aegis's grid and glow).
+    colors.insert("grid".to_string(), color_to_css(p.accent.with_alpha(0.20)));
+    colors.insert("glow".to_string(), color_to_css(p.accent.with_alpha(0.36)));
+    colors.insert(
+        "core".to_string(),
+        color_to_css(p.foreground.with_alpha(0.96)),
+    );
+    colors.insert("amber".to_string(), color_to_css(p.meter_mid));
     colors
 }
 
@@ -432,6 +520,19 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn runtime_dir_override_wins() {
+        let dir = runtime_dir_from(Some("/preview/dir".into()));
+        assert_eq!(dir, PathBuf::from("/preview/dir"));
+    }
+
+    #[test]
+    fn runtime_dir_without_override_is_the_daemon_runtime_dir() {
+        let daemon = crate::config::Config::runtime_dir();
+        assert_eq!(runtime_dir_from(None), daemon);
+        assert_eq!(runtime_dir_from(Some("".into())), daemon);
+    }
+
+    #[test]
     fn default_style_has_no_package_and_uses_omarchy_palette() {
         let style = resolve_runtime_style(&OsdConfig::default(), None).unwrap();
         assert_eq!(style.style, "default");
@@ -439,6 +540,103 @@ mod tests {
         assert!(style.package_dir.is_none());
         assert!(style.custom_qml.is_none());
         assert!(style.colors.contains_key("accent"));
+        assert!(style.shell.is_none());
+        assert!(serde_json::to_value(&style).unwrap().get("shell").is_none());
+    }
+
+    #[test]
+    fn decorative_package_roles_follow_the_selected_palette() {
+        let palette = Palette {
+            accent: Color::rgb(0.25, 0.5, 0.75),
+            foreground: Color::rgb(0.8, 0.7, 0.6),
+            meter_mid: Color::rgb(0.7, 0.4, 0.9),
+            ..Palette::fallback()
+        };
+        let colors = semantic_colors(palette);
+        assert_eq!(
+            colors["grid"],
+            color_to_css(palette.accent.with_alpha(0.20))
+        );
+        assert_eq!(
+            colors["glow"],
+            color_to_css(palette.accent.with_alpha(0.36))
+        );
+        assert_eq!(
+            colors["core"],
+            color_to_css(palette.foreground.with_alpha(0.96))
+        );
+        assert_eq!(colors["amber"], colors["warning"]);
+    }
+
+    #[test]
+    fn shell_layout_resolves_chrome_without_replacing_the_recipe() {
+        let cfg = OsdConfig {
+            layout: OsdLayout::Shell,
+            ..OsdConfig::default()
+        };
+        let style = resolve_runtime_style(&cfg, None).unwrap();
+        assert!(style.shell.is_some());
+        assert_eq!(style.visual.layers.len(), cfg.visual.layers.len());
+        assert!(serde_json::to_value(&style).unwrap()["shell"]["border_colors"].is_array());
+    }
+
+    #[test]
+    fn shell_line_package_matches_the_recipe() {
+        #[derive(serde::Deserialize)]
+        struct Recipe {
+            osd: OsdConfig,
+        }
+        let recipe: Recipe =
+            toml::from_str(include_str!("../../examples/osd-recipes/shell-line.toml")).unwrap();
+        let package =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/osd-packages/shell-line");
+        let cfg = OsdConfig {
+            plugin_path: Some(package),
+            ..OsdConfig::default()
+        };
+        let style = resolve_runtime_style(&cfg, None).unwrap();
+        assert_eq!(style.layout, recipe.osd.layout);
+        assert_eq!(style.palette, OsdPaletteSource::Omarchy);
+        assert!(style.shell.is_some());
+        assert!(style.custom_qml.is_none());
+        assert_eq!(
+            serde_json::to_value(style.frame).unwrap(),
+            serde_json::to_value(recipe.osd.frame).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(style.visual).unwrap(),
+            serde_json::to_value(recipe.osd.visual).unwrap()
+        );
+    }
+
+    #[test]
+    fn shell_dots_package_matches_the_recipe() {
+        #[derive(serde::Deserialize)]
+        struct Recipe {
+            osd: OsdConfig,
+        }
+        let recipe: Recipe =
+            toml::from_str(include_str!("../../examples/osd-recipes/shell-dots.toml")).unwrap();
+        let package =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/osd-packages/shell-dots");
+        let cfg = OsdConfig {
+            plugin_path: Some(package),
+            ..OsdConfig::default()
+        };
+        let style = resolve_runtime_style(&cfg, None).unwrap();
+        assert_eq!(style.layout, OsdLayout::Shell);
+        assert_eq!(style.palette, OsdPaletteSource::Omarchy);
+        assert!(style.shell.is_some());
+        assert!(style.custom_qml.is_none());
+        assert_eq!(style.visual.layers[0].kind, OsdLayerKind::Dots);
+        assert_eq!(
+            serde_json::to_value(style.frame).unwrap(),
+            serde_json::to_value(recipe.osd.frame).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(style.visual).unwrap(),
+            serde_json::to_value(recipe.osd.visual).unwrap()
+        );
     }
 
     #[test]
@@ -587,6 +785,84 @@ mod tests {
     }
 
     #[test]
+    fn luddite_example_package_resolves_custom_qml_with_shell_chrome() {
+        let package_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/osd-packages/luddite");
+        let qml_entry = package_dir.join("LudditeOsd.qml");
+
+        assert!(package_dir.join(PACKAGE_MANIFEST).is_file());
+        assert!(qml_entry.is_file());
+        assert!(package_dir.join("LudditeIcon.qml").is_file());
+        assert!(package_dir.join("LudditeEdge.qml").is_file());
+
+        let style_name = package_dir.to_string_lossy().to_string();
+        let style = resolve_runtime_style(&OsdConfig::default(), Some(&style_name)).unwrap();
+
+        assert_eq!(style.palette, OsdPaletteSource::Omarchy);
+        assert_eq!(style.layout, OsdLayout::Shell);
+        assert_eq!(style.custom_qml.as_deref(), Some(qml_entry.as_path()));
+        // The QML reads the popup chrome from the shell tokens, which only
+        // the shell layout resolves.
+        assert!(style.shell.is_some());
+    }
+
+    /// Packages copy examples/osd-packages to /usr/share/voxtype/osd, and
+    /// `voxtype configure`, the Omarchy panel and `voxtype info styles` all
+    /// list styles from that directory. Every shipped package must be listed
+    /// there with its description and resolve, or it cannot be picked.
+    #[test]
+    fn every_shipped_package_is_listed_and_resolves() {
+        let shipped = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/osd-packages");
+        let styles = list_installed_styles_in(std::slice::from_ref(&shipped));
+
+        let mut dirs: Vec<String> = fs::read_dir(&shipped)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        dirs.sort();
+        let listed: Vec<&str> = styles.iter().skip(1).map(|s| s.name.as_str()).collect();
+        assert_eq!(listed, dirs, "every shipped directory must be a package");
+        assert!(listed.contains(&"luddite"));
+
+        for installed in styles.iter().skip(1) {
+            let dir = installed.dir.as_ref().unwrap();
+            assert!(
+                installed.description.is_some(),
+                "{}: the pickers show the manifest description",
+                installed.name
+            );
+            let manifest = load_manifest(dir).unwrap().unwrap();
+            assert_eq!(manifest.name, installed.name, "manifest name matches dir");
+            resolve_runtime_style(&OsdConfig::default(), Some(&dir.to_string_lossy()))
+                .unwrap_or_else(|e| panic!("{} does not resolve: {e}", installed.name));
+        }
+    }
+
+    #[test]
+    fn card_scale_is_clamped_and_non_finite_falls_back() {
+        for (input, expected) in [
+            (0.5, 0.5),
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (10.0, 4.0),
+            (0.25, 0.5),
+        ] {
+            let cfg = OsdConfig {
+                card_scale: input,
+                ..OsdConfig::default()
+            };
+            let style = resolve_runtime_style(&cfg, None).unwrap();
+            assert!(
+                (style.card_scale - expected).abs() < 1e-6,
+                "{input} -> {}",
+                style.card_scale
+            );
+        }
+    }
+
+    #[test]
     fn minimal_manifest_preserves_user_layout_frame_and_visual() {
         let tmp = tempdir().unwrap();
         fs::write(
@@ -637,16 +913,91 @@ mod tests {
 
     #[test]
     fn system_package_dir_is_last_candidate_after_user_paths() {
+        // The user's directories are injected: other tests change HOME, and
+        // reading it twice here raced with them.
         let system = Path::new("/fake/system/osd");
-        let dirs = candidate_package_dirs_with_system("neon", system);
-        assert_eq!(dirs.last(), Some(&system.join("neon")));
-        let home_config = dirs::home_dir().unwrap().join(".config/voxtype/osd/neon");
-        let user_idx = dirs.iter().position(|p| *p == home_config).unwrap();
-        assert!(user_idx < dirs.len() - 1, "user path must precede system");
+        let user = UserDirs {
+            home: Some(PathBuf::from("/fake/home")),
+            xdg_config: Some("/fake/xdg-config".into()),
+            xdg_data: Some(String::new()),
+        };
+        let dirs: Vec<PathBuf> = user_then_system_roots_in("osd", system, &user)
+            .into_iter()
+            .map(|root| root.join("neon"))
+            .collect();
+        assert_eq!(
+            dirs,
+            [
+                "/fake/xdg-config/voxtype/osd/neon",
+                "/fake/home/.config/voxtype/osd/neon",
+                "/fake/home/.local/share/voxtype/osd/neon",
+                "/fake/system/osd/neon",
+            ]
+            .map(PathBuf::from)
+        );
 
         assert_eq!(
             candidate_package_dirs("neon").last(),
             Some(&PathBuf::from("/usr/share/voxtype/osd/neon"))
+        );
+    }
+
+    #[test]
+    fn relocatable_prefix_shares_sit_between_user_paths_and_system_dir() {
+        let user = UserDirs {
+            home: Some(PathBuf::from("/fake/home")),
+            xdg_config: None,
+            xdg_data: None,
+        };
+        let appimage_prefix = Path::new("/tmp/.mount_vox/usr");
+        let osd_roots = user_then_system_roots_with_prefix(
+            "osd",
+            Path::new("/usr/share/voxtype/osd"),
+            &user,
+            Some(appimage_prefix),
+        );
+        assert_eq!(
+            osd_roots,
+            [
+                "/fake/home/.config/voxtype/osd",
+                "/fake/home/.local/share/voxtype/osd",
+                "/tmp/.mount_vox/usr/share/voxtype/osd",
+                "/usr/share/voxtype/osd",
+            ]
+            .map(PathBuf::from)
+        );
+
+        let recipe_roots = user_then_system_roots_with_prefix(
+            "osd-recipes",
+            Path::new("/usr/share/voxtype/osd-recipes"),
+            &user,
+            Some(appimage_prefix),
+        );
+        assert_eq!(
+            recipe_roots,
+            [
+                "/fake/home/.config/voxtype/osd-recipes",
+                "/fake/home/.local/share/voxtype/osd-recipes",
+                "/tmp/.mount_vox/usr/share/voxtype/osd-recipes",
+                "/usr/share/voxtype/osd-recipes",
+            ]
+            .map(PathBuf::from)
+        );
+
+        let usr_roots = user_then_system_roots_with_prefix(
+            "osd",
+            Path::new("/usr/share/voxtype/osd"),
+            &user,
+            Some(Path::new("/usr")),
+        );
+        assert_eq!(
+            usr_roots,
+            [
+                "/fake/home/.config/voxtype/osd",
+                "/fake/home/.local/share/voxtype/osd",
+                "/usr/share/voxtype/osd",
+            ]
+            .map(PathBuf::from)
         );
     }
 
@@ -765,9 +1116,19 @@ mod tests {
 
     #[test]
     fn expand_tilde_resolves_home() {
-        let home = dirs::home_dir().unwrap();
-        assert_eq!(expand_tilde(Path::new("~/x/y")), home.join("x/y"));
-        assert_eq!(expand_tilde(Path::new("/abs/x")), PathBuf::from("/abs/x"));
+        let home = Some(Path::new("/fake/home"));
+        assert_eq!(
+            expand_tilde_in(Path::new("~/x/y"), home),
+            PathBuf::from("/fake/home/x/y")
+        );
+        assert_eq!(
+            expand_tilde_in(Path::new("/abs/x"), home),
+            PathBuf::from("/abs/x")
+        );
+        assert_eq!(
+            expand_tilde_in(Path::new("~/x"), None),
+            PathBuf::from("~/x")
+        );
     }
 
     #[test]

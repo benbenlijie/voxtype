@@ -1,6 +1,7 @@
 //! `voxtype record start|stop|toggle|cancel` — write override files for the
 //! daemon and send the appropriate signal. The override files (model,
-//! output_mode, profile, smart_auto_submit, auto_submit, shift_enter_newlines)
+//! language, output_mode, profile, smart_auto_submit, auto_submit,
+//! shift_enter_newlines)
 //! are intentionally separate sentinels under `runtime_dir/`; merging them
 //! would invent write-race surface that doesn't exist today (see
 //! `docs/REFACTORING.md`).
@@ -16,8 +17,32 @@ pub(crate) fn send_record_command(
     config: &config::Config,
     action: RecordAction,
     top_level_model: Option<&str>,
+    top_level_language: Option<&str>,
 ) -> anyhow::Result<()> {
     use voxtype::OutputModeOverride;
+
+    if let RecordAction::Start {
+        stdout,
+        ref exec,
+        foreground,
+        no_vad,
+        ..
+    }
+    | RecordAction::Toggle {
+        stdout,
+        ref exec,
+        foreground,
+        no_vad,
+        ..
+    } = action
+    {
+        if stdout || !exec.is_empty() || foreground || no_vad {
+            anyhow::bail!(
+                "--stdout, --exec, --foreground, and --no-vad require --oneshot (zero-daemon mode).\n  \
+                 Example: voxtype --oneshot record start --stdout"
+            );
+        }
+    }
 
     // Verify the daemon is alive before writing any override files; the
     // process-existence check (and stale-lockfile cleanup) lives in
@@ -69,6 +94,30 @@ pub(crate) fn send_record_command(
         }
     }
 
+    // The language for this one recording (#484). Checked against the
+    // engine and model the recording will use before anything is written.
+    // `record start --language` fails on a language that cannot apply. The
+    // top-level `voxtype --language X record start` was accepted and ignored
+    // before, so there it only warns, and existing keybindings keep working.
+    let language_override = match (action.language_override(), top_level_language) {
+        (Some(language), _) => {
+            voxtype::model_catalog::language_override_config(config, model_override, language)
+                .map_err(|why| anyhow::anyhow!("--language: {why}"))?;
+            Some(language)
+        }
+        (None, Some(language)) => {
+            match voxtype::model_catalog::language_override_config(config, model_override, language)
+            {
+                Ok(_) => Some(language),
+                Err(why) => {
+                    eprintln!("Warning: --language is ignored for this recording: {why}");
+                    None
+                }
+            }
+        }
+        (None, None) => None,
+    };
+
     // Write output mode override file if specified
     // For file mode, format is "file" or "file:/path/to/file"
     if let Some(mode_override) = action.output_mode_override() {
@@ -94,6 +143,13 @@ pub(crate) fn send_record_command(
         let override_file = config::Config::runtime_dir().join("model_override");
         std::fs::write(&override_file, model)
             .map_err(|e| anyhow::anyhow!("Failed to write model override: {}", e))?;
+    }
+
+    // Write language override file if specified
+    if let Some(language) = language_override {
+        let override_file = config::Config::runtime_dir().join("language_override");
+        std::fs::write(&override_file, language)
+            .map_err(|e| anyhow::anyhow!("Failed to write language override: {}", e))?;
     }
 
     // Write smart auto-submit override file if specified
@@ -224,7 +280,15 @@ pub(crate) fn send_record_command(
     // the daemon handles the signal still cancels it instead of being swept
     // up as a leftover.
     let start_request = runtime_dir_file(START_REQUEST_FILE);
+    let no_feedback_override = runtime_dir_file("no_feedback_override");
     if signal == libc::SIGUSR1 {
+        // Write the audio feedback suppression sentinel only when starting a
+        // recording so `record toggle --no-feedback` on stop never leaves a
+        // stale file behind for the next recording (#1141).
+        if action.suppress_feedback() {
+            std::fs::write(&no_feedback_override, "true")
+                .map_err(|e| anyhow::anyhow!("Failed to write no_feedback override: {}", e))?;
+        }
         std::fs::write(&start_request, trigger_stamp())
             .map_err(|e| anyhow::anyhow!("Failed to write start request: {}", e))?;
     }
@@ -233,6 +297,9 @@ pub(crate) fn send_record_command(
     if result != 0 {
         if signal == libc::SIGUSR1 {
             let _ = std::fs::remove_file(&start_request);
+            if action.suppress_feedback() {
+                let _ = std::fs::remove_file(&no_feedback_override);
+            }
         }
         return Err(anyhow::anyhow!(
             "Failed to send signal to daemon: {}",
@@ -486,7 +553,11 @@ mod tests {
         let writer_state = state.clone();
         let daemon = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
-            std::fs::write(&writer_state, "idle\n").unwrap();
+            // Mirror the daemon's atomic write; a plain fs::write truncates
+            // first and this reader can catch the empty window.
+            let tmp = writer_state.with_extension("tmp");
+            std::fs::write(&tmp, "idle\n").unwrap();
+            std::fs::rename(&tmp, &writer_state).unwrap();
         });
 
         let cancel = dir.path().join("cancel");
