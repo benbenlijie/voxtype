@@ -1,0 +1,54 @@
+
+state_file = "auto"
+
+[hotkey]
+key = "RIGHTALT"
+modifiers = []
+mode = "push_to_talk"
+enabled = false
+
+[audio]
+device = "pulse"
+sample_rate = 16000
+max_duration_secs = 60
+
+[whisper]
+mode = "remote"
+remote_endpoint = "http://127.0.0.1:18763"
+remote_model = "Qwen3-ASR-1.7B"
+remote_timeout_secs = 90
+model = "large-v3-turbo"
+language = "zh"
+translate = false
+flash_attention = true
+
+[output]
+mode = "clipboard"
+fallback_to_clipboard = true
+type_delay_ms = 0
+paste_keys = "shift+insert"
+post_output_command = "@HOME@/.local/share/voxtype/controls/paste"
+
+[output.post_process]
+command = "@HOME@/.local/bin/voxtype-t2s"
+timeout_ms = 3000
+trim = true
+fallback_on_empty = true
+
+[output.notification]
+on_recording_start = false
+on_recording_stop = false
+on_transcription = true
+
+[text]
+spoken_punctuation = true
+replacements = { "句号" = "。", "逗号" = "，", "问号" = "？", "感叹号" = "！", "冒号" = "：", "分号" = "；", "顿号" = "、", "省略号" = "……", "左括号" = "（", "右括号" = "）" }
+
+[vad]
+enabled = true
+threshold = 0.35
+backend = "whisper"
+min_speech_duration_ms = 120
+
+[osd]
+enabled = false

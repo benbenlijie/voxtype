@@ -1,5 +1,7 @@
 # 个人中文听写配置
 
+> 使用本地 Qwen3-ASR、鼠标侧键和实时浮窗时，请看 [Qwen X11 安装与回滚](qwen/README.md)。下文保留 Whisper 安装流程。
+
 这套配置是 `personal-setup` 分支上的个人层：把「用得习惯」的 Voxtype 设置、
 中文后处理脚本和 systemd 服务打包成一条命令可以还原的形态。
 
